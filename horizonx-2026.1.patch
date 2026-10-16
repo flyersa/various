@@ -1,0 +1,2451 @@
+From 1b31175333e4a1a1f38581e465153f663a5cf0ee Mon Sep 17 00:00:00 2001
+From: Enrico Kern <enrico.kern@stackxperts.com>
+Date: Tue, 13 Oct 2026 17:39:39 +0000
+Subject: [PATCH] horizonX: cross-request caching and large-cloud fixes for
+ Horizon 2026.1
+
+Cache list calls (images, flavors, key pairs, availability zones,
+volumes, networks, ports, floating IPs, security groups, projects,
+usage) in memcached across requests, scoped to the token or to project
+and role set, invalidated by every write that goes through Horizon.
+
+Send tenant_id and id filters to neutron instead of letting
+openstacksdk filter the whole cloud client-side, stop the admin network
+list from following every pagination link, fetch only the images,
+servers and subnets a page shows, run placement lookups in parallel,
+cache microversion and extension discovery per process, and load
+policy files once.
+
+Also fixes openstacksdk regressions in stable/2026.1:
+
+- Launch Instance offered none of the existing ports. Keys the port
+  wrapper adds to an openstacksdk resource (admin_state, trunk_id)
+  never reached the JSON, and the dialog only shows ports whose
+  admin_state is UP.
+- The trunk create and edit dialogs offered no ports, because they
+  read admin_state_up and openstacksdk calls it is_admin_state_up.
+  Changing a trunk's admin state was ignored.
+- Saving a trunk without changes failed with a 500.
+- Trunk subports were never recognised as subports: the trunk list
+  is a generator and was walked twice.
+
+The Ports tab of a network in the admin panel lists the ports of all
+projects again. Since the fix for bug 1996108 it showed only the ports
+of the project the admin is logged into, so ports of other projects and
+ports without a project (floating IPs, router gateways) were missing.
+
+Developed by Uponu GmbH (https://www.uponu.com).
+---
+ horizon/utils/cached.py                       | 630 ++++++++++++++++++
+ openstack_auth/policy.py                      |   4 +
+ openstack_dashboard/api/_nova.py              |  19 +-
+ openstack_dashboard/api/cinder.py             | 125 +++-
+ openstack_dashboard/api/glance.py             |  45 +-
+ openstack_dashboard/api/keystone.py           |  25 +-
+ openstack_dashboard/api/neutron.py            | 265 +++++++-
+ openstack_dashboard/api/nova.py               |  69 +-
+ openstack_dashboard/api/placement.py          |  25 +-
+ .../dashboards/admin/floating_ips/views.py    |  59 +-
+ .../dashboards/admin/instances/views.py       |  15 +-
+ .../dashboards/admin/networks/ports/tables.py |  12 +
+ .../dashboards/admin/networks/views.py        |  19 +-
+ .../dashboards/admin/volumes/views.py         |  17 +-
+ .../dashboards/project/instances/views.py     |  80 ++-
+ .../dashboards/project/volumes/views.py       |  63 +-
+ 16 files changed, 1321 insertions(+), 151 deletions(-)
+ create mode 100644 horizon/utils/cached.py
+
+diff --git a/horizon/utils/cached.py b/horizon/utils/cached.py
+new file mode 100644
+index 000000000..47c804c9d
+--- /dev/null
++++ b/horizon/utils/cached.py
+@@ -0,0 +1,630 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Cross-request caching of openstack_dashboard.api list calls.
++
++``@memoized`` keys on the request object, so its entries die with the
++request. ``@cached_api`` stores results in Django's default cache instead,
++under a key built from the function, the scope ids of the current user
++(token, project, roles, ...), the call arguments and a set of version
++counters. Writes that go through horizon call ``bump_versions()``, which
++increments the counters and orphans every entry that referenced the old
++value. Any cache backend error falls back to calling the function.
++
++Values are pickled, zlib-compressed above 16 KiB and stored behind a small
++header. Payloads above ``HORIZONX_CACHE_CHUNK_BYTES`` (default 900 KiB) are
++split over several keys because memcached rejects items larger than
++``item_size_max`` (1 MiB by default) and Django's backend ignores that
++error.
++
++The ``token`` scope isolates entries per auth token. The ``authz`` scope
++shares an entry between tokens scoped to the same project with the same
++role set; use it only for calls whose result depends on nothing else.
++Payloads are pickles, so the cache backend must only be reachable by
++horizon itself, as for cache-backed sessions.
++"""
++
++import copy
++import functools
++import hashlib
++import logging
++import pickle
++import struct
++import threading
++import time
++import zlib
++
++from django.conf import settings
++from django.core.cache import caches
++
++LOG = logging.getLogger(__name__)
++
++# memcached keys are limited to 250 bytes including Django's KEY_PREFIX.
++_KEY_PREFIX = 'h2c:'
++# Bump when the stored format changes, so workers of different versions
++# never read each other's entries during a rolling upgrade.
++_RESPONSE_NS = 'r2:'
++_HASH_LEN = 32
++
++# Version counters use the backend's default timeout.
++_VERSION_KEY_TIMEOUT = None
++
++_MISS = object()
++
++# magic | codec | flags | chunk count | payload length | created | digest
++_MAGIC = b'h2c2'
++_HEADER = struct.Struct('!4scBIQQ16s')
++_CODEC_PICKLE = b'p'
++_CODEC_ZLIB = b'z'
++_FLAG_REBIND = 0x01
++
++_COMPRESS_MIN_BYTES = 16 * 1024
++_DEFAULT_CHUNK_BYTES = 900 * 1024
++_DEFAULT_MAX_BYTES = 64 * 1024 * 1024
++# Chunks expire after their header, so a valid header implies its chunks.
++_CHUNK_GRACE_SECONDS = 60
++
++# A function whose result cannot be serialised is called uncached for this
++# long in the worker that hit the problem.
++_BYPASS_SECONDS = 600
++
++# Marks frozen wrappers whose ``request`` attribute is re-attached on read.
++_REBIND_ATTR = '_h2c_rebind_request'
++
++_RESOURCE_INTERNALS = frozenset(('manager',))
++
++# One lock per key while it is being filled, to avoid concurrent fills of
++# the same key within a worker.
++_locks_lock = threading.Lock()
++_locks: dict = {}
++
++# qualname -> time.monotonic() until which the function is not cached.
++_bypass_until: dict = {}
++
++# qualnames whose payload passed one local pickle round trip in this worker.
++_validated: set = set()
++
++
++def _setting(name, default):
++    return getattr(settings, name, default)
++
++
++def _get_lock(key):
++    with _locks_lock:
++        lock = _locks.get(key)
++        if lock is None:
++            lock = _locks[key] = threading.Lock()
++        return lock
++
++
++def _drop_lock(key):
++    with _locks_lock:
++        _locks.pop(key, None)
++
++
++def _bypassed(qualname):
++    until = _bypass_until.get(qualname)
++    if until is None:
++        return False
++    if until > time.monotonic():
++        return True
++    _bypass_until.pop(qualname, None)
++    return False
++
++
++def _bypass(qualname, reason):
++    _bypass_until[qualname] = time.monotonic() + _BYPASS_SECONDS
++    LOG.warning("cached_api: not caching %s for %d s in this worker: %s",
++                qualname, _BYPASS_SECONDS, reason)
++
++
++def _own_attrs(obj):
++    """Return the instance ``__dict__`` without calling ``__getattr__``.
++
++    Client Resources load missing attributes from the API in
++    ``__getattr__``, so ``hasattr`` on them can trigger a request.
++    """
++    try:
++        return vars(obj)
++    except TypeError:
++        return {}
++
++
++def _thaw_resource(cls, state):
++    """Rebuild a client Resource from its frozen ``__dict__``.
++
++    ``__init__`` is skipped and the object is marked loaded, so the lazy
++    loading ``__getattr__`` never runs. ``manager`` is ``None``: attributes,
++    properties and ``to_dict()`` work, methods that call the API do not.
++    """
++    obj = cls.__new__(cls)
++    obj.__dict__.update(state)
++    obj.__dict__['manager'] = None
++    obj.__dict__['_loaded'] = True
++    return obj
++
++
++class _FrozenResource(object):
++    """Pickle carrier for a novaclient, cinderclient or keystoneclient Resource.
++
++    Unpickles as an instance of the original class via ``_thaw_resource``.
++    """
++
++    def __init__(self, cls, state):
++        self.cls = cls
++        self.state = state
++
++    def __reduce__(self):
++        return (_thaw_resource, (self.cls, self.state))
++
++
++class _FrozenInner(object):
++    """Picklable stand-in for a glance image.
++
++    glanceclient builds the image class (a warlock model) from the API
++    schema at runtime, so it cannot be pickled by reference. This class
++    offers the same attribute and mapping access on top of a plain dict.
++    It has no ``__slots__`` because views set attributes on images
++    (``image.tenant_name``).
++    """
++
++    def __init__(self, info, extras=None):
++        self._info = dict(info) if info else {}
++        if extras:
++            self.__dict__.update(extras)
++
++    def __getattr__(self, name):
++        # Only reached for names missing from __dict__. _info itself can be
++        # missing while pickle restores the object.
++        if name == '_info':
++            raise AttributeError(name)
++        try:
++            return self.__dict__['_info'][name]
++        except KeyError:
++            raise AttributeError(name)
++
++    def __getitem__(self, key):
++        return self._info[key]
++
++    def __contains__(self, key):
++        return key in self._info
++
++    def keys(self):
++        return self._info.keys()
++
++    def items(self):
++        return self._info.items()
++
++    def __iter__(self):
++        return iter(self._info)
++
++    def __len__(self):
++        return len(self._info)
++
++    def __repr__(self):
++        return '_FrozenInner(%r)' % (self._info,)
++
++    def to_dict(self):
++        return copy.deepcopy(self._info)
++
++    def is_loaded(self):
++        return True
++
++    def __reduce__(self):
++        extras = {k: v for k, v in self.__dict__.items() if k != '_info'}
++        return (_FrozenInner, (self._info, extras))
++
++
++class _Freezer(object):
++    """Replace client Resources in a value with picklable equivalents.
++
++    Lists, tuples and dicts are walked recursively. The caller keeps the
++    live value; only the copy that goes into the cache is frozen.
++    """
++
++    def __init__(self):
++        # Set when a frozen wrapper had a ``request`` attribute.
++        self.rebind = False
++
++    def freeze(self, value):
++        if value is None or isinstance(value, (str, bytes, int, float, bool)):
++            return value
++        # Unchanged containers are returned as they are, so pickle's memo
++        # keeps shared objects shared (a client Resource holds each value in
++        # _info and as an attribute). Dict subclasses are always copied
++        # because warlock models are dict subclasses.
++        if isinstance(value, dict):
++            out = {k: self.freeze(v) for k, v in value.items()}
++            if type(value) is dict and all(
++                    out[k] is v for k, v in value.items()):
++                return value
++            return out
++        if isinstance(value, list):
++            out = [self.freeze(v) for v in value]
++            if type(value) is list and all(
++                    a is b for a, b in zip(out, value)):
++                return value
++            return out
++        if isinstance(value, tuple):
++            out = [self.freeze(v) for v in value]
++            if all(a is b for a, b in zip(out, value)):
++                return value
++            if hasattr(value, '_make'):
++                return type(value)._make(out)
++            return tuple(out)
++
++        attrs = _own_attrs(value)
++
++        # APIResourceWrapper subclasses keep the client object in
++        # _apiresource and may carry extra attributes (volume.transfer).
++        if attrs.get('_apiresource') is not None:
++            return self._freeze_wrapper(value, attrs)
++
++        # Client Resource: _info holds the API response, other attributes
++        # may have been set by horizon (flavor.extras).
++        if isinstance(attrs.get('_info'), dict):
++            state = {k: self.freeze(v) for k, v in attrs.items()
++                     if k not in _RESOURCE_INTERNALS}
++            return _FrozenResource(type(value), state)
++
++        if hasattr(value, 'items') and hasattr(value, '__contains__'):
++            try:
++                return _FrozenInner(
++                    self.freeze({k: value[k] for k in value}))
++            except Exception:
++                pass
++
++        return value
++
++    def _freeze_wrapper(self, value, attrs):
++        cls = type(value)
++        shell = cls.__new__(cls)
++        state = dict(attrs)
++        inner = state.pop('_apiresource')
++        if state.pop('request', None) is not None:
++            shell.__dict__[_REBIND_ATTR] = True
++            self.rebind = True
++        if isinstance(inner, dict) and type(inner) is not dict:
++            frozen_inner = _FrozenInner(
++                self.freeze({k: inner[k] for k in inner}))
++        else:
++            frozen_inner = self.freeze(inner)
++        shell.__dict__['_apiresource'] = frozen_inner
++        for name, val in state.items():
++            shell.__dict__[name] = self.freeze(val)
++        return shell
++
++
++def _freeze_value(value):
++    return _Freezer().freeze(value)
++
++
++def _rebind_requests(value, request, depth=0):
++    """Re-attach the current request to frozen wrappers that had one."""
++    if depth > 4:
++        return
++    if isinstance(value, (list, tuple)):
++        for item in value:
++            _rebind_requests(item, request, depth + 1)
++    elif isinstance(value, dict):
++        for item in value.values():
++            _rebind_requests(item, request, depth + 1)
++    else:
++        attrs = _own_attrs(value)
++        if attrs.pop(_REBIND_ATTR, False):
++            attrs['request'] = request
++
++
++class _TooLarge(Exception):
++    pass
++
++
++def _chunk_key(key, digest, index):
++    return '%s:%s:%d' % (key, digest.hex()[:12], index)
++
++
++def _store(cache, key, frozen, ttl, rebind, validate):
++    blob = pickle.dumps(frozen, pickle.HIGHEST_PROTOCOL)
++    if validate:
++        # Some objects pickle fine and fail to unpickle; find out here
++        # rather than on every cache hit.
++        pickle.loads(blob)
++    codec = _CODEC_PICKLE
++    if len(blob) >= _COMPRESS_MIN_BYTES:
++        blob = zlib.compress(blob, 1)
++        codec = _CODEC_ZLIB
++    if len(blob) > _setting('HORIZONX_CACHE_MAX_BYTES', _DEFAULT_MAX_BYTES):
++        raise _TooLarge('%d bytes after compression' % len(blob))
++    chunk = _setting('HORIZONX_CACHE_CHUNK_BYTES', _DEFAULT_CHUNK_BYTES)
++    digest = hashlib.sha256(blob).digest()[:16]
++    flags = _FLAG_REBIND if rebind else 0
++    created = int(time.time())
++    if len(blob) <= chunk:
++        header = _HEADER.pack(_MAGIC, codec, flags, 0, len(blob), created,
++                              digest)
++        cache.set(key, header + blob, timeout=ttl)
++        return
++    parts = [blob[i:i + chunk] for i in range(0, len(blob), chunk)]
++    failed = cache.set_many(
++        {_chunk_key(key, digest, i): part for i, part in enumerate(parts)},
++        timeout=ttl + _CHUNK_GRACE_SECONDS)
++    if failed:
++        LOG.debug("cached_api: %d of %d chunks not stored for %s",
++                  len(failed), len(parts), key)
++        return
++    header = _HEADER.pack(_MAGIC, codec, flags, len(parts), len(blob),
++                          created, digest)
++    cache.set(key, header, timeout=ttl)
++
++
++def _load(cache, key):
++    """Return ``(value, needs_rebind)`` or ``(_MISS, False)``."""
++    raw = cache.get(key)
++    if not isinstance(raw, bytes) or len(raw) < _HEADER.size:
++        return _MISS, False
++    magic, codec, flags, chunks, length, _created, digest = (
++        _HEADER.unpack_from(raw))
++    if magic != _MAGIC:
++        return _MISS, False
++    if chunks == 0:
++        blob = raw[_HEADER.size:]
++    else:
++        keys = [_chunk_key(key, digest, i) for i in range(chunks)]
++        got = cache.get_many(keys)
++        if len(got) != chunks:
++            return _MISS, False
++        blob = b''.join(got[k] for k in keys)
++    if (len(blob) != length or
++            hashlib.sha256(blob).digest()[:16] != digest):
++        return _MISS, False
++    if codec == _CODEC_ZLIB:
++        blob = zlib.decompress(blob)
++    elif codec != _CODEC_PICKLE:
++        return _MISS, False
++    return pickle.loads(blob), bool(flags & _FLAG_REBIND)
++
++
++def _scope_id(request, scope):
++    """Return the id of ``scope`` for the user of ``request``."""
++    user = getattr(request, 'user', None)
++    if scope == 'token':
++        token = getattr(user, 'token', None)
++        return getattr(token, 'id', '') or ''
++    if scope == 'project':
++        return getattr(user, 'project_id', '') or ''
++    if scope == 'user':
++        return getattr(user, 'id', '') or ''
++    if scope == 'domain':
++        return (getattr(user, 'user_domain_id', '') or
++                getattr(user, 'domain_id', '') or '')
++    if scope == 'authz':
++        # Tokens without a project (domain or system scope) are not shared.
++        project = getattr(user, 'project_id', '') or ''
++        if not project:
++            token = getattr(user, 'token', None)
++            return 'token:' + (getattr(token, 'id', '') or '')
++        roles = sorted({r.get('name', '') for r in
++                        (getattr(user, 'roles', None) or [])
++                        if isinstance(r, dict)})
++        return 'project:%s|roles:%s' % (project, ','.join(roles))
++    raise ValueError("unknown cached_api scope %r" % scope)
++
++
++def _version_key(scope_value, resource):
++    return '{prefix}vk:{resource}:{scope}'.format(
++        prefix=_KEY_PREFIX, resource=resource, scope=scope_value)
++
++
++def _hash_args(args, kwargs):
++    # args[0] is the request.
++    safe_args = args[1:] if args else ()
++    try:
++        payload = pickle.dumps(
++            (safe_args, sorted(kwargs.items())),
++            pickle.HIGHEST_PROTOCOL)
++    except Exception:
++        payload = repr((safe_args, sorted(kwargs.items()))).encode('utf-8')
++    return hashlib.sha256(payload).hexdigest()[:_HASH_LEN]
++
++
++def _resolve_versions(request, version_specs):
++    """Read all version counters of a call in one round trip."""
++    if not version_specs:
++        return ()
++    keys = []
++    for spec in version_specs:
++        resource, scope = spec.split(':', 1)
++        if scope == 'global':
++            keys.append(_version_key('global', resource))
++        else:
++            sval = _scope_id(request, scope)
++            keys.append(_version_key(sval, resource))
++    try:
++        got = caches['default'].get_many(keys)
++    except Exception:
++        LOG.debug("cached_api: version get_many failed", exc_info=True)
++        return tuple(0 for _ in keys)
++    return tuple(got.get(k, 0) for k in keys)
++
++
++def _build_key(func, scope_tuple, version_values, request, args, kwargs):
++    parts = [func.__module__, func.__qualname__]
++    for s in scope_tuple:
++        parts.append('%s=%s' % (s, _scope_id(request, s)))
++    if version_values:
++        parts.append('v=' + ','.join(str(v) for v in version_values))
++    parts.append('a=' + _hash_args(args, kwargs))
++    raw = '|'.join(parts)
++    digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()
++    return _KEY_PREFIX + _RESPONSE_NS + digest
++
++
++def _read(cache, key, request, qualname):
++    try:
++        value, rebind = _load(cache, key)
++    except Exception:
++        LOG.debug("cached_api: read failed for %s; treating as miss",
++                  qualname, exc_info=True)
++        return _MISS
++    if value is not _MISS and rebind:
++        _rebind_requests(value, request)
++    return value
++
++
++def _write(cache, key, value, qualname, ttl):
++    freezer = _Freezer()
++    try:
++        frozen = freezer.freeze(value)
++    except Exception as e:
++        _bypass(qualname, 'freeze failed (%s)' % e)
++        return
++    try:
++        _store(cache, key, frozen, ttl, freezer.rebind,
++               validate=qualname not in _validated)
++        _validated.add(qualname)
++    except _TooLarge as e:
++        _bypass(qualname, 'result too large (%s)' % e)
++    except (pickle.PicklingError, pickle.UnpicklingError, TypeError,
++            AttributeError, RecursionError) as e:
++        _bypass(qualname, 'result is not serialisable (%s)' % e)
++    except Exception:
++        LOG.debug("cached_api: set failed for %s", qualname, exc_info=True)
++
++
++def _cache_busted(request):
++    # ?cache_bust=1 on a page forces fresh API reads.
++    try:
++        return bool(request.GET.get('cache_bust'))
++    except Exception:
++        return False
++
++
++def cached_api(ttl, scope=('token',), versions=()):
++    """Cache the return value of an openstack_dashboard.api list helper.
++
++    The decorated function must take ``request`` as its first positional
++    argument.
++
++    :param ttl: time to live in seconds. ``HORIZONX_CACHE_TTLS`` in the
++        settings (``{'<module>.<qualname>': seconds}``) overrides it per
++        function.
++    :param scope: tuple of scope names: ``'token'``, ``'project'``,
++        ``'user'``, ``'domain'`` or ``'authz'`` (project plus role set,
++        shared between tokens).
++    :param versions: tuple of version counters, ``'<resource>:<scope>'``
++        with scope ``'project'``, ``'user'``, ``'domain'`` or ``'global'``.
++        Bumping one of them invalidates the entries that used it.
++    """
++    if isinstance(scope, str):
++        scope = (scope,)
++    scope_tuple = tuple(scope)
++    version_tuple = tuple(versions)
++
++    def decorate(func):
++        qualname = func.__qualname__
++        ttl_name = '%s.%s' % (func.__module__, qualname)
++
++        @functools.wraps(func)
++        def wrapper(*args, **kwargs):
++            request = args[0] if args else kwargs.get('request')
++            if (request is None or _bypassed(qualname) or
++                    _cache_busted(request)):
++                return func(*args, **kwargs)
++
++            cache = caches['default']
++            try:
++                versions_now = _resolve_versions(request, version_tuple)
++                key = _build_key(func, scope_tuple, versions_now,
++                                 request, args, kwargs)
++            except Exception:
++                LOG.debug("cached_api: key build failed for %s; bypassing",
++                          qualname, exc_info=True)
++                return func(*args, **kwargs)
++
++            value = _read(cache, key, request, qualname)
++            if value is not _MISS:
++                return value
++
++            lock = _get_lock(key)
++            try:
++                with lock:
++                    value = _read(cache, key, request, qualname)
++                    if value is not _MISS:
++                        return value
++                    value = func(*args, **kwargs)
++                    ttl_now = _setting('HORIZONX_CACHE_TTLS', {}).get(
++                        ttl_name, ttl)
++                    _write(cache, key, value, qualname, ttl_now)
++                    return value
++            finally:
++                _drop_lock(key)
++
++        wrapper._cached_api = True
++        wrapper._cached_api_ttl = ttl
++        wrapper._cached_api_scope = scope_tuple
++        wrapper._cached_api_versions = version_tuple
++        return wrapper
++
++    return decorate
++
++
++class ProcessTTLCache(object):
++    """Per-process cache with a fixed time to live.
++
++    Meant for values that only change on upgrades, such as API version
++    ranges and extension lists, keyed by endpoint URL. ``None`` cannot be
++    stored; ``get`` returns ``None`` on a miss.
++    """
++
++    def __init__(self, ttl):
++        self.ttl = ttl
++        self._data = {}
++
++    def get(self, key):
++        hit = self._data.get(key)
++        if hit is not None and hit[0] > time.monotonic():
++            return hit[1]
++        return None
++
++    def set(self, key, value):
++        self._data[key] = (time.monotonic() + self.ttl, value)
++
++
++def bump_versions(request, version_specs):
++    """Increment the given version counters.
++
++    Entries that used the previous value of a counter are no longer read.
++    Call it from the create, update and delete helpers in
++    ``openstack_dashboard.api``. Backend errors are logged and ignored.
++    """
++    if not version_specs:
++        return
++    cache = caches['default']
++    for spec in version_specs:
++        try:
++            resource, scope = spec.split(':', 1)
++            if scope == 'global':
++                key = _version_key('global', resource)
++            else:
++                sval = _scope_id(request, scope)
++                if not sval:
++                    continue
++                key = _version_key(sval, resource)
++            try:
++                cache.incr(key)
++            except ValueError:
++                # The counter does not exist yet. add() does not overwrite
++                # a counter another worker created in the meantime.
++                cache.add(key, 1, timeout=_VERSION_KEY_TIMEOUT)
++        except Exception:
++            LOG.debug("cached_api: version bump failed for %s",
++                      spec, exc_info=True)
+diff --git a/openstack_auth/policy.py b/openstack_auth/policy.py
+index cb14fc89f..55e4079cd 100644
+--- a/openstack_auth/policy.py
++++ b/openstack_auth/policy.py
+@@ -134,6 +134,10 @@ def _get_enforcer():
+                 LOG.warning("Cannot load a policy file '%s' for service '%s' "
+                             "due to ValueError. The file might be wrongly "
+                             "formatted.", policy_file, service)
++            else:
++                # enforce() stats every policy file on each check. They
++                # only change on a redeploy, which restarts horizon.
++                enforcer.use_conf = False
+ 
+             # Ensure enforcer.rules is populated.
+             if enforcer.rules:
+diff --git a/openstack_dashboard/api/_nova.py b/openstack_dashboard/api/_nova.py
+index 4d237cc46..35fe3a759 100644
+--- a/openstack_dashboard/api/_nova.py
++++ b/openstack_dashboard/api/_nova.py
+@@ -22,6 +22,7 @@ from novaclient import api_versions
+ from novaclient import client as nova_client
+ 
+ from horizon import exceptions as horizon_exceptions
++from horizon.utils.cached import ProcessTTLCache
+ from horizon.utils import memoized
+ 
+ from openstack_dashboard.api import base
+@@ -133,10 +134,24 @@ class Server(base.APIResourceWrapper):
+         return getattr(self, 'OS-EXT-SRV-ATTR:user_data', "")
+ 
+ 
++# Nova's microversion range per endpoint; it only changes on upgrades.
++_server_versions = ProcessTTLCache(600)
++
++
++def _get_server_version_range(request):
++    nova_url = base.url_for(request, 'compute')
++    versions = _server_versions.get(nova_url)
++    if versions is None:
++        versions = api_versions._get_server_version_range(
++            novaclient(request))
++        if not versions[1].is_null():
++            _server_versions.set(nova_url, versions)
++    return versions
++
++
+ @memoized.memoized
+ def get_microversion(request, features):
+-    client = novaclient(request)
+-    min_ver, max_ver = api_versions._get_server_version_range(client)
++    min_ver, max_ver = _get_server_version_range(request)
+     return (microversions.get_microversion_for_features(
+         'nova', features, api_versions.APIVersion, min_ver, max_ver))
+ 
+diff --git a/openstack_dashboard/api/cinder.py b/openstack_dashboard/api/cinder.py
+index 7d023a213..eafdbde52 100644
+--- a/openstack_dashboard/api/cinder.py
++++ b/openstack_dashboard/api/cinder.py
+@@ -31,6 +31,9 @@ from cinderclient import exceptions as cinder_exception
+ from cinderclient.v3.contrib import list_extensions as cinder_list_extensions
+ 
+ from horizon import exceptions
++from horizon.utils.cached import bump_versions
++from horizon.utils.cached import cached_api
++from horizon.utils.cached import ProcessTTLCache
+ from horizon.utils.memoized import memoized
+ 
+ from openstack_dashboard.api import _nova
+@@ -250,6 +253,23 @@ def cinderclient(request, version=None):
+     return c
+ 
+ 
++# Cinder's microversion range per endpoint. get_microversion() runs several
++# times per page, each time a GET on the cinder root.
++_server_versions = ProcessTTLCache(600)
++
++
++def _get_server_version(cinder_url, insecure, cacert):
++    versions = _server_versions.get(cinder_url)
++    if versions is None:
++        versions = cinder_client.get_server_version(cinder_url,
++                                                    insecure, cacert)
++        # cinderclient returns 2.0/2.0 or 3.0/3.0 when it cannot read the
++        # version document; do not keep that.
++        if (versions[1].ver_major, versions[1].ver_minor) > (3, 0):
++            _server_versions.set(cinder_url, versions)
++    return versions
++
++
+ def get_microversion(request, features):
+     try:
+         version, cinder_url = _find_cinder_url(request)
+@@ -259,8 +279,7 @@ def get_microversion(request, features):
+     insecure = settings.OPENSTACK_SSL_NO_VERIFY
+     cacert = settings.OPENSTACK_SSL_CACERT
+ 
+-    min_ver, max_ver = cinder_client.get_server_version(cinder_url,
+-                                                        insecure, cacert)
++    min_ver, max_ver = _get_server_version(cinder_url, insecure, cacert)
+     return microversions.get_microversion_for_features(
+         'cinder', features, api_versions.APIVersion, min_ver, max_ver)
+ 
+@@ -293,6 +312,9 @@ def version_get():
+     return api_version['version']
+ 
+ 
++_VOLUME_VERSIONS = ('volume:project',)
++
++
+ def volume_list(request, search_opts=None, marker=None, sort_dir="desc"):
+     volumes, _, __ = volume_list_paged(
+         request, search_opts=search_opts, marker=marker, paginate=False,
+@@ -320,6 +342,11 @@ def update_pagination(entities, page_size, marker, sort_dir):
+     return entities, has_more_data, has_prev_data
+ 
+ 
++@cached_api(
++    ttl=60,
++    scope=('token', 'project'),
++    versions=_VOLUME_VERSIONS,
++)
+ @profiler.trace
+ def volume_list_paged(request, search_opts=None, marker=None, paginate=False,
+                       sort_dir="desc"):
+@@ -405,6 +432,7 @@ def volume_create(request, size, name, description, volume_type,
+             'group_id': group_id}
+ 
+     volume = client.volumes.create(size, **data)
++    bump_versions(request, _VOLUME_VERSIONS)
+     return Volume(volume)
+ 
+ 
+@@ -412,33 +440,43 @@ def volume_create(request, size, name, description, volume_type,
+ def volume_extend(request, volume_id, new_size):
+     client = _cinderclient_with_features(request,
+                                          'extend_in_use_volume')
+-    return client.volumes.extend(volume_id, new_size)
++    result = client.volumes.extend(volume_id, new_size)
++    bump_versions(request, _VOLUME_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def volume_delete(request, volume_id):
+-    return cinderclient(request).volumes.delete(volume_id)
++    result = cinderclient(request).volumes.delete(volume_id)
++    bump_versions(request, _VOLUME_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def volume_retype(request, volume_id, new_type, migration_policy):
+-    return cinderclient(request).volumes.retype(volume_id,
+-                                                new_type,
+-                                                migration_policy)
++    result = cinderclient(request).volumes.retype(volume_id,
++                                                  new_type,
++                                                  migration_policy)
++    bump_versions(request, _VOLUME_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def volume_set_bootable(request, volume_id, bootable):
+-    return cinderclient(request).volumes.set_bootable(volume_id,
+-                                                      bootable)
++    result = cinderclient(request).volumes.set_bootable(volume_id,
++                                                        bootable)
++    bump_versions(request, _VOLUME_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def volume_update(request, volume_id, name, description):
+     vol_data = {'name': name,
+                 'description': description}
+-    return cinderclient(request).volumes.update(volume_id,
+-                                                **vol_data)
++    result = cinderclient(request).volumes.update(volume_id,
++                                                  **vol_data)
++    bump_versions(request, _VOLUME_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+@@ -495,6 +533,14 @@ def volume_snapshot_list(request, search_opts=None):
+     return snapshots
+ 
+ 
++_SNAPSHOT_VERSIONS = ('snapshot:project',)
++
++
++@cached_api(
++    ttl=60,
++    scope=('token', 'project'),
++    versions=_SNAPSHOT_VERSIONS,
++)
+ @profiler.trace
+ def volume_snapshot_list_paged(request, search_opts=None, marker=None,
+                                paginate=False, sort_dir="desc"):
+@@ -533,13 +579,17 @@ def volume_snapshot_create(request, volume_id, name,
+             'description': description,
+             'force': force}
+ 
+-    return VolumeSnapshot(cinderclient(request).volume_snapshots.create(
++    result = VolumeSnapshot(cinderclient(request).volume_snapshots.create(
+         volume_id, **data))
++    bump_versions(request, _SNAPSHOT_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def volume_snapshot_delete(request, snapshot_id):
+-    return cinderclient(request).volume_snapshots.delete(snapshot_id)
++    result = cinderclient(request).volume_snapshots.delete(snapshot_id)
++    bump_versions(request, _SNAPSHOT_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+@@ -788,6 +838,14 @@ def default_quota_update(request, **kwargs):
+     cinderclient(request).quota_classes.update(DEFAULT_QUOTA_NAME, **kwargs)
+ 
+ 
++_VOLUME_TYPE_VERSIONS = ('volumetype:global',)
++
++
++@cached_api(
++    ttl=1800,
++    scope=('token',),
++    versions=_VOLUME_TYPE_VERSIONS,
++)
+ @profiler.trace
+ def volume_type_list(request):
+     return cinderclient(request).volume_types.list()
+@@ -795,17 +853,21 @@ def volume_type_list(request):
+ 
+ @profiler.trace
+ def volume_type_create(request, name, description=None, is_public=True):
+-    return cinderclient(request).volume_types.create(name, description,
+-                                                     is_public)
++    result = cinderclient(request).volume_types.create(name, description,
++                                                       is_public)
++    bump_versions(request, _VOLUME_TYPE_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def volume_type_update(request, volume_type_id, name=None, description=None,
+                        is_public=None):
+-    return cinderclient(request).volume_types.update(volume_type_id,
+-                                                     name,
+-                                                     description,
+-                                                     is_public)
++    result = cinderclient(request).volume_types.update(volume_type_id,
++                                                       name,
++                                                       description,
++                                                       is_public)
++    bump_versions(request, _VOLUME_TYPE_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+@@ -817,7 +879,9 @@ def volume_type_default(request):
+ @profiler.trace
+ def volume_type_delete(request, volume_type_id):
+     try:
+-        return cinderclient(request).volume_types.delete(volume_type_id)
++        result = cinderclient(request).volume_types.delete(volume_type_id)
++        bump_versions(request, _VOLUME_TYPE_VERSIONS)
++        return result
+     except cinder_exception.BadRequest:
+         raise exceptions.BadRequest(_(
+             "This volume type is used by one or more volumes."))
+@@ -967,6 +1031,10 @@ def service_list(request):
+     return cinderclient(request).services.list()
+ 
+ 
++@cached_api(
++    ttl=3600,
++    scope=('token', 'project'),
++)
+ @profiler.trace
+ def availability_zone_list(request, detailed=False):
+     return cinderclient(request).availability_zones.list(detailed=detailed)
+@@ -1133,6 +1201,14 @@ def group_type_spec_unset(request, group_type_id, keys):
+     return group_type._apiresource.unset_keys(keys)
+ 
+ 
++_GROUP_VERSIONS = ('group:project',)
++
++
++@cached_api(
++    ttl=300,
++    scope=('token', 'project'),
++    versions=_GROUP_VERSIONS,
++)
+ @profiler.trace
+ def group_list(request, search_opts=None):
+     client = _cinderclient_with_generic_groups(request)
+@@ -1186,7 +1262,9 @@ def group_create(request, name, group_type, volume_types,
+         params['description'] = description
+     if availability_zone is not None:
+         params['availability_zone'] = availability_zone
+-    return Group(client.groups.create(**params))
++    result = Group(client.groups.create(**params))
++    bump_versions(request, _GROUP_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+@@ -1194,15 +1272,18 @@ def group_create_from_source(request, name, group_snapshot_id=None,
+                              source_group_id=None, description=None,
+                              user_id=None, project_id=None):
+     client = _cinderclient_with_generic_groups(request)
+-    return Group(client.groups.create_from_src(
++    result = Group(client.groups.create_from_src(
+         group_snapshot_id, source_group_id, name, description,
+         user_id, project_id))
++    bump_versions(request, _GROUP_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def group_delete(request, group_id, delete_volumes=False):
+     client = _cinderclient_with_generic_groups(request)
+     client.groups.delete(group_id, delete_volumes)
++    bump_versions(request, _GROUP_VERSIONS)
+ 
+ 
+ @profiler.trace
+diff --git a/openstack_dashboard/api/glance.py b/openstack_dashboard/api/glance.py
+index 2100a87e2..32022df5a 100644
+--- a/openstack_dashboard/api/glance.py
++++ b/openstack_dashboard/api/glance.py
+@@ -34,6 +34,8 @@ from glanceclient.v2 import client
+ 
+ 
+ from horizon import messages
++from horizon.utils.cached import bump_versions
++from horizon.utils.cached import cached_api
+ from horizon.utils.memoized import memoized
+ from openstack_dashboard.api import base
+ from openstack_dashboard.contrib.developer.profiler import api as profiler
+@@ -173,9 +175,14 @@ def _normalize_list_input(filters, **kwargs):
+     _normalize_owner_id_filter(filters)
+ 
+ 
++_IMAGE_VERSIONS = ('image:project', 'image:global')
++
++
+ @profiler.trace
+ def image_delete(request, image_id):
+-    return glanceclient(request).images.delete(image_id)
++    result = glanceclient(request).images.delete(image_id)
++    bump_versions(request, _IMAGE_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+@@ -188,15 +195,26 @@ def image_get(request, image_id):
+ @profiler.trace
+ def image_deactivate(request, image_id):
+     """Deactivates an Image"""
+-    return glanceclient(request).images.deactivate(image_id)
++    result = glanceclient(request).images.deactivate(image_id)
++    bump_versions(request, _IMAGE_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def image_reactivate(request, image_id):
+     """Reactivates an Image"""
+-    return glanceclient(request).images.reactivate(image_id)
+-
+-
++    result = glanceclient(request).images.reactivate(image_id)
++    bump_versions(request, _IMAGE_VERSIONS)
++    return result
++
++
++# The image list depends only on the project and the roles. Images created
++# outside horizon show up when the entry expires.
++@cached_api(
++    ttl=600,
++    scope=('authz',),
++    versions=('image:project', 'image:global'),
++)
+ @profiler.trace
+ def image_list_detailed(request, marker=None, sort_dir='desc',
+                         sort_key='created_at', filters=None, paginate=False,
+@@ -308,8 +326,10 @@ def image_list_detailed(request, marker=None, sort_dir='desc',
+ def image_update(request, image_id, **kwargs):
+     image_data = kwargs.get('data', None)
+     try:
+-        return Image(glanceclient(request).images.update(
++        result = Image(glanceclient(request).images.update(
+             image_id, **kwargs))
++        bump_versions(request, _IMAGE_VERSIONS)
++        return result
+     finally:
+         if image_data:
+             try:
+@@ -475,6 +495,7 @@ def image_create(request, **kwargs):
+     image = glanceclient(request).images.create(**kwargs)
+     if location is not None:
+         glanceclient(request).images.add_location(image.id, location, {})
++    bump_versions(request, _IMAGE_VERSIONS)
+ 
+     if data:
+         if isinstance(data, str):
+@@ -515,15 +536,19 @@ def image_create(request, **kwargs):
+ @profiler.trace
+ def image_update_properties(request, image_id, remove_props=None, **kwargs):
+     """Add or update a custom property of an image."""
+-    return glanceclient(request).images.update(image_id,
+-                                               remove_props,
+-                                               **kwargs)
++    result = glanceclient(request).images.update(image_id,
++                                                 remove_props,
++                                                 **kwargs)
++    bump_versions(request, _IMAGE_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def image_delete_properties(request, image_id, keys):
+     """Delete custom properties for an image."""
+-    return glanceclient(request, '2').images.update(image_id, keys)
++    result = glanceclient(request, '2').images.update(image_id, keys)
++    bump_versions(request, _IMAGE_VERSIONS)
++    return result
+ 
+ 
+ class BaseGlanceMetadefAPIResourceWrapper(base.APIResourceWrapper):
+diff --git a/openstack_dashboard/api/keystone.py b/openstack_dashboard/api/keystone.py
+index 618a2f435..d51b25677 100644
+--- a/openstack_dashboard/api/keystone.py
++++ b/openstack_dashboard/api/keystone.py
+@@ -32,6 +32,8 @@ from openstack_auth import backend
+ from openstack_auth import utils as auth_utils
+ 
+ from horizon import exceptions
++from horizon.utils.cached import bump_versions
++from horizon.utils.cached import cached_api
+ 
+ from openstack_dashboard.api import base
+ from openstack_dashboard.contrib.developer.profiler import api as profiler
+@@ -254,14 +256,19 @@ def domain_update(request, domain_id, name=None, description=None,
+     return response
+ 
+ 
++_TENANT_VERSIONS = ('tenant:domain', 'tenant:global')
++
++
+ @profiler.trace
+ def tenant_create(request, name, description=None, enabled=None,
+                   domain=None, **kwargs):
+     manager = VERSIONS.get_project_manager(request, admin=True)
+     try:
+-        return manager.create(name, domain,
+-                              description=description,
+-                              enabled=enabled, **kwargs)
++        result = manager.create(name, domain,
++                                description=description,
++                                enabled=enabled, **kwargs)
++        bump_versions(request, _TENANT_VERSIONS)
++        return result
+     except keystone_exceptions.Conflict:
+         raise exceptions.Conflict()
+ 
+@@ -347,8 +354,14 @@ def tenant_get(request, project, admin=True):
+ def tenant_delete(request, project):
+     manager = VERSIONS.get_project_manager(request, admin=True)
+     manager.delete(project)
++    bump_versions(request, _TENANT_VERSIONS)
+ 
+ 
++@cached_api(
++    ttl=600,
++    scope=('token', 'user'),
++    versions=_TENANT_VERSIONS,
++)
+ @profiler.trace
+ def tenant_list(request, paginate=False, marker=None, domain=None, user=None,
+                 admin=True, filters=None):
+@@ -385,8 +398,10 @@ def tenant_update(request, project, name=None, description=None,
+                   enabled=None, domain=None, **kwargs):
+     manager = VERSIONS.get_project_manager(request, admin=True)
+     try:
+-        return manager.update(project, name=name, description=description,
+-                              enabled=enabled, domain=domain, **kwargs)
++        result = manager.update(project, name=name, description=description,
++                                enabled=enabled, domain=domain, **kwargs)
++        bump_versions(request, _TENANT_VERSIONS)
++        return result
+     except keystone_exceptions.Conflict:
+         raise exceptions.Conflict()
+ 
+diff --git a/openstack_dashboard/api/neutron.py b/openstack_dashboard/api/neutron.py
+index f95ec4311..7e4df7620 100644
+--- a/openstack_dashboard/api/neutron.py
++++ b/openstack_dashboard/api/neutron.py
+@@ -36,12 +36,16 @@ from neutronclient.v2_0 import client as neutron_client
+ from novaclient import exceptions as nova_exc
+ import openstack
+ from openstack import exceptions as sdk_exceptions
++from openstack.network.v2 import network as sdk_network
+ import requests
+ 
+ from openstack_auth import utils as auth_utils
+ 
+ from horizon import exceptions
+ from horizon import messages
++from horizon.utils.cached import bump_versions
++from horizon.utils.cached import cached_api
++from horizon.utils.cached import ProcessTTLCache
+ from horizon.utils.memoized import memoized
+ from openstack_dashboard.api import base
+ from openstack_dashboard.api import nova
+@@ -86,6 +90,9 @@ class NeutronAPIDictWrapper(base.APIDictWrapper):
+                 apidict['admin_state'] = 'UP'
+             else:
+                 apidict['admin_state'] = 'DOWN'
++            # The trunk panels still read neutronclient's admin_state_up.
++            if 'admin_state_up' not in apidict:
++                apidict['admin_state_up'] = apidict['is_admin_state_up']
+         if 'admin_state_up' in apidict:
+             if apidict['admin_state_up']:
+                 apidict['admin_state'] = 'UP'
+@@ -767,15 +774,25 @@ class FloatingIpManager(object):
+         else:
+             port_search_opts = {}
+         fips = list(self.net_client.ips(**search_opts))
+-        # Get port list to add instance_id to floating IP list
+-        # instance_id is stored in device_id attribute
+-        ports = port_list(self.request, **port_search_opts)
+-        port_dict = collections.OrderedDict([(p['id'], p) for p in ports])
+         fips_list = []
+         for fip in fips:
+             fips_list.append(fip.to_dict())
++        # instance_id is the device_id of the associated port. Neutron's
++        # fip-port-details extension returns device_id and device_owner with
++        # each floating IP; list ports only for floating IPs without it.
++        port_dict = {}
++        if any(fip.get('port_id') and not fip.get('port_details')
++               for fip in fips_list):
++            ports = port_list(self.request, **port_search_opts)
++            port_dict = collections.OrderedDict([(p['id'], p) for p in ports])
+         for fip in fips_list:
+-            self._set_instance_info(fip, port_dict.get(fip['port_id']))
++            port = port_dict.get(fip['port_id'])
++            if port is None and fip.get('port_details'):
++                details = fip['port_details']
++                port = types.SimpleNamespace(
++                    device_id=details.get('device_id'),
++                    device_owner=details.get('device_owner') or '')
++            self._set_instance_info(fip, port)
+         return [FloatingIp(fip) for fip in fips_list]
+ 
+     @profiler.trace
+@@ -1076,6 +1093,75 @@ def list_resources_with_long_filters(list_method,
+         return resources
+ 
+ 
++def _project_filter(params):
++    """Translate horizon's ``tenant_id`` filter for openstacksdk.
++
++    For ports, subnets, subnet pools, routers and trunks openstacksdk only
++    knows ``project_id`` as a server-side filter. An unknown ``tenant_id`` is
++    not sent to neutron; the SDK lists everything the token can see and
++    filters client-side, which for an admin token is the whole cloud.
++    """
++    if 'tenant_id' not in params:
++        return params
++    params = dict(params)
++    tenant_id = params.pop('tenant_id')
++    params.setdefault('project_id', tenant_id)
++    return params
++
++
++# Above this many networks one unfiltered subnet listing is cheaper than
++# several filtered ones.
++_SUBNET_LOOKUP_MAX_NETWORKS = 100
++_SUBNET_LOOKUP_CHUNK = 40
++_ID_LOOKUP_CHUNK = 40
++
++
++def _networks_by_ids(request, ids, params):
++    """Fetch networks by id with a server-side filter.
++
++    openstacksdk has no server-side ``id`` filter for networks: it lists
++    every network the token can see and filters client-side, once per id
++    (571 networks and ~4 s per call for an admin on a large cloud). Neutron
++    filters by id itself, so query it directly and build the SDK objects
++    the same way the SDK builds them from a list response.
++    """
++    query = {k: v for k, v in params.items()
++             if k not in ('id', 'retrieve_all', 'paginated')}
++    query = sdk_network.Network._query_mapping._transpose(
++        query, sdk_network.Network)
++    client = networkclient(request)
++    ids = sorted(ids)
++    networks = []
++    for i in range(0, len(ids), _ID_LOOKUP_CHUNK):
++        resp = client.get('/networks',
++                          params=dict(query, id=ids[i:i + _ID_LOOKUP_CHUNK]),
++                          raise_exc=False)
++        sdk_exceptions.raise_from_response(resp)
++        networks.extend(sdk_network.Network.existing(**raw)
++                        for raw in resp.json().get('networks', []))
++    return networks
++
++
++def _subnets_for_networks(request, networks):
++    """List the subnets of ``networks`` only.
++
++    The subnet ``id`` filter is client-side in openstacksdk, ``network_id``
++    is server-side, so filter by network.
++    """
++    net_ids = sorted({n.id for n in networks
++                      if getattr(n, 'subnet_ids', None)})
++    if not net_ids:
++        return []
++    if len(net_ids) > _SUBNET_LOOKUP_MAX_NETWORKS:
++        return subnet_list(request)
++    subnets = []
++    for i in range(0, len(net_ids), _SUBNET_LOOKUP_CHUNK):
++        subnets.extend(subnet_list(
++            request,
++            network_id=tuple(net_ids[i:i + _SUBNET_LOOKUP_CHUNK])))
++    return subnets
++
++
+ @profiler.trace
+ def trunk_show(request, trunk_id):
+     LOG.debug("trunk_show(): trunk_id=%s", trunk_id)
+@@ -1086,7 +1172,7 @@ def trunk_show(request, trunk_id):
+ @profiler.trace
+ def trunk_list(request, **params):
+     LOG.debug("trunk_list(): params=%s", params)
+-    trunks = networkclient(request).trunks(**params)
++    trunks = networkclient(request).trunks(**_project_filter(params))
+     if not isinstance(trunks, (types.GeneratorType, list)):
+         trunks = [trunks]
+     return [Trunk(t.to_dict()) for t in trunks]
+@@ -1155,12 +1241,18 @@ def trunk_update(request, trunk_id, old_trunk, new_trunk):
+         """
+         return frozenset(d.items())
+ 
++    # The edit form sends the admin state as neutronclient's admin_state_up,
++    # openstacksdk calls it is_admin_state_up.
++    for t in (old_trunk, new_trunk):
++        if 'admin_state_up' in t:
++            t['is_admin_state_up'] = t['admin_state_up']
++
+     # cf. neutron_lib/api/definitions/trunk.py
+     updatable_props = ('is_admin_state_up', 'description', 'name')
+     prop_diff = {
+         k: new_trunk[k]
+         for k in updatable_props
+-        if old_trunk[k] != new_trunk[k]}
++        if k in new_trunk and old_trunk.get(k) != new_trunk[k]}
+ 
+     subports_old = {dict2frozenset(d): d
+                     for d in old_trunk.get('sub_ports', [])}
+@@ -1196,7 +1288,10 @@ def trunk_update(request, trunk_id, old_trunk, new_trunk):
+         trunk = networkclient(request).add_trunk_subports(
+             trunk_id, dicts_create)
+ 
+-    return Trunk(trunk.to_dict())
++    # Nothing changed: trunk is still the plain dict the browser sent.
++    if hasattr(trunk, 'to_dict'):
++        trunk = trunk.to_dict()
++    return Trunk(trunk)
+ 
+ 
+ @profiler.trace
+@@ -1216,6 +1311,11 @@ def _network_list_paged(request, page_data, params):
+     return update_pagination(nets, page_data)
+ 
+ 
++@cached_api(
++    ttl=600,
++    scope=('token', 'project'),
++    versions=('network:project', 'network:global'),
++)
+ @profiler.trace
+ def network_list(request, single_page=False, **params):
+     LOG.debug("network_list(): params=%s", params)
+@@ -1225,24 +1325,25 @@ def network_list(request, single_page=False, **params):
+     if 'id' in params and isinstance(params['id'], list):
+         list_values = params['id']
+     if single_page is True:
+-        params['retrieve_all'] = False
++        # openstacksdk ignores neutronclient's retrieve_all=False and
++        # follows every next link unless paginated is False.
++        params['paginated'] = False
+ 
+     networks = []
+     if 'tenant_id' in params:
+         params['project_id'] = params.pop('tenant_id')
+-    for value in list_values:
+-        params['id'] = value
+-        for net in networkclient(request).networks(**params):
+-            networks.append(net)
+-    if not list_values:
++    if list_values:
++        networks = _networks_by_ids(request, list_values, params)
++    else:
+         networks = networkclient(request).networks(**params)
+ 
+-    # Get subnet list to expand subnet info in network list.
+-    subnets = subnet_list(request)
+-    subnet_dict = dict((s['id'], s) for s in subnets)
+-
+     if not isinstance(networks, (list, types.GeneratorType)):
+         networks = [networks]
++    networks = list(networks)
++
++    # Get subnet list to expand subnet info in network list.
++    subnets = _subnets_for_networks(request, networks)
++    subnet_dict = dict((s['id'], s) for s in subnets)
+     nets_with_subnet = []
+     net_ids = set()
+ 
+@@ -1598,6 +1699,14 @@ def _perform_query(
+     return networks, has_more_data, has_prev_data
+ 
+ 
++_NETWORK_VERSIONS = ('network:project', 'network:global')
++
++
++@cached_api(
++    ttl=600,
++    scope=('token', 'project'),
++    versions=_NETWORK_VERSIONS,
++)
+ @profiler.trace
+ def network_list_for_tenant(request, tenant_id, include_external=False,
+                             include_pre_auto_allocate=False, page_data=None,
+@@ -1700,6 +1809,7 @@ def network_create(request, **kwargs):
+     if 'tenant_id' not in kwargs:
+         kwargs['tenant_id'] = request.user.project_id
+     network = networkclient(request).create_network(**kwargs).to_dict()
++    bump_versions(request, _NETWORK_VERSIONS)
+     return Network(network)
+ 
+ 
+@@ -1709,6 +1819,7 @@ def network_update(request, network_id, **kwargs):
+               {'network_id': network_id, 'params': kwargs})
+     network = networkclient(request).update_network(network_id,
+                                                     **kwargs).to_dict()
++    bump_versions(request, _NETWORK_VERSIONS)
+     return Network(network)
+ 
+ 
+@@ -1717,13 +1828,14 @@ def network_delete(request, network_id):
+     LOG.debug("network_delete(): netid=%s", network_id)
+     networkclient(request).delete_network(network_id)
+     request.session['network_deleted'] = network_id
++    bump_versions(request, _NETWORK_VERSIONS)
+ 
+ 
+ @profiler.trace
+ @memoized
+ def subnet_list(request, **params):
+     LOG.debug("subnet_list(): params=%s", params)
+-    subnets = networkclient(request).subnets(**params)
++    subnets = networkclient(request).subnets(**_project_filter(params))
+     ret_val = [Subnet(s.to_dict()) for s in subnets]
+     return ret_val
+ 
+@@ -1763,6 +1875,8 @@ def subnet_create(request, network_id, **kwargs):
+         kwargs['tenant_id'] = request.user.project_id
+     body.update(kwargs)
+     subnet = networkclient(request).create_subnet(**body).to_dict()
++    # Cached network lists carry their subnets.
++    bump_versions(request, _NETWORK_VERSIONS)
+     return Subnet(subnet)
+ 
+ 
+@@ -1772,6 +1886,7 @@ def subnet_update(request, subnet_id, **kwargs):
+               {'subnet_id': subnet_id, 'kwargs': kwargs})
+     subnet = networkclient(request).update_subnet(subnet_id,
+                                                   **kwargs).to_dict()
++    bump_versions(request, _NETWORK_VERSIONS)
+     return Subnet(subnet)
+ 
+ 
+@@ -1779,12 +1894,14 @@ def subnet_update(request, subnet_id, **kwargs):
+ def subnet_delete(request, subnet_id):
+     LOG.debug("subnet_delete(): subnetid=%s", subnet_id)
+     networkclient(request).delete_subnet(subnet_id)
++    bump_versions(request, _NETWORK_VERSIONS)
+ 
+ 
+ @profiler.trace
+ def subnetpool_list(request, **params):
+     LOG.debug("subnetpool_list(): params=%s", params)
+-    subnetpools = networkclient(request).subnet_pools(**params)
++    subnetpools = networkclient(request).subnet_pools(
++        **_project_filter(params))
+     if not isinstance(subnetpools, (types.GeneratorType, list)):
+         subnetpools = [subnetpools]
+     return [SubnetPool(s.to_dict()) for s in subnetpools]
+@@ -1850,6 +1967,14 @@ def subnetpool_delete(request, subnetpool_id):
+     return networkclient(request).delete_subnet_pool(subnetpool_id)
+ 
+ 
++_PORT_VERSIONS = ('port:project',)
++
++
++@cached_api(
++    ttl=300,
++    scope=('token', 'project'),
++    versions=_PORT_VERSIONS,
++)
+ @profiler.trace
+ @memoized
+ def port_list(request, **params):
+@@ -1860,7 +1985,7 @@ def port_list(request, **params):
+                   "Use project_id instead.")
+ 
+     LOG.debug("port_list(): params=%s", params)
+-    ports = networkclient(request).ports(**params)
++    ports = networkclient(request).ports(**_project_filter(params))
+     if not isinstance(ports, (types.GeneratorType, list)):
+         ports = [ports]
+     return [Port(p.to_dict()) for p in ports]
+@@ -1886,13 +2011,16 @@ def port_list_with_trunk_types(request, **params):
+     if not is_extension_supported(request, 'trunk'):
+         return port_list(request, **params)
+ 
+-    ports = networkclient(request).ports(**params)
++    params = _project_filter(params)
++    # Wrap plain dicts like port_list() does. Keys the wrappers add to an
++    # openstacksdk resource (admin_state, trunk_id, ...) never reach
++    # to_dict(), and without admin_state Launch Instance hides every port.
++    ports = [p.to_dict() for p in networkclient(request).ports(**params)]
+     trunk_filters = {}
+-    if 'tenant_id' in params:
+-        trunk_filters['tenant_id'] = params['tenant_id']
+-    elif 'project_id' in params:
++    if 'project_id' in params:
+         trunk_filters['project_id'] = params['project_id']
+-    trunks = networkclient(request).trunks(**trunk_filters)
++    # A generator, and it is walked twice below.
++    trunks = list(networkclient(request).trunks(**trunk_filters))
+     parent_ports = set(t['port_id'] for t in trunks)
+     # Create a dict map for child ports (port ID to trunk info)
+     child_ports = dict((s['port_id'],
+@@ -1945,6 +2073,7 @@ def port_create(request, network_id, **kwargs):
+         kwargs['tenant_id'] = request.user.project_id
+     kwargs['network_id'] = network_id
+     port = networkclient(request).create_port(**kwargs).to_dict()
++    bump_versions(request, _PORT_VERSIONS)
+     return Port(port)
+ 
+ 
+@@ -1952,6 +2081,7 @@ def port_create(request, network_id, **kwargs):
+ def port_delete(request, port_id):
+     LOG.debug("port_delete(): portid=%s", port_id)
+     networkclient(request).delete_port(port_id)
++    bump_versions(request, _PORT_VERSIONS)
+ 
+ 
+ @profiler.trace
+@@ -1960,6 +2090,7 @@ def port_update(request, port_id, **kwargs):
+               {'port_id': port_id, 'kwargs': kwargs})
+     kwargs = unescape_port_kwargs(**kwargs)
+     port = networkclient(request).update_port(port_id, **kwargs).to_dict()
++    bump_versions(request, _PORT_VERSIONS)
+     return Port(port)
+ 
+ 
+@@ -1988,7 +2119,7 @@ def router_get(request, router_id, **params):
+ 
+ @profiler.trace
+ def router_list(request, **params):
+-    routers = networkclient(request).routers(**params)
++    routers = networkclient(request).routers(**_project_filter(params))
+     if not isinstance(routers, (types.GeneratorType, list)):
+         routers = [routers]
+     return [Router(r) for r in routers]
+@@ -2113,6 +2244,20 @@ def list_dhcp_agent_hosting_networks(request, network, **params):
+     return [Agent(a.to_dict()) for a in agents]
+ 
+ 
++@profiler.trace
++def dhcp_agent_network_counts(request):
++    """Number of DHCP agents hosting each network.
++
++    One call per DHCP agent instead of one call per network.
++    """
++    client = networkclient(request)
++    counts = collections.Counter()
++    for agent in client.agents(agent_type='DHCP agent'):
++        for network in client.dhcp_agent_hosting_networks(agent):
++            counts[network.id] += 1
++    return counts
++
++
+ @profiler.trace
+ def list_l3_agent_hosting_router(request, router, **params):
+     agents = networkclient(request).routers_hosting_l3_agents(router,
+@@ -2149,6 +2294,14 @@ def floating_ip_pools_list(request):
+     return FloatingIpManager(request).list_pools()
+ 
+ 
++_FIP_VERSIONS = ('fip:project',)
++
++
++@cached_api(
++    ttl=600,
++    scope=('token', 'project'),
++    versions=_FIP_VERSIONS,
++)
+ @memoized
+ def tenant_floating_ip_list(request, all_tenants=False, **search_opts):
+     return FloatingIpManager(request).list(all_tenants=all_tenants,
+@@ -2180,19 +2333,27 @@ def tenant_floating_ip_get(request, floating_ip_id):
+ 
+ 
+ def tenant_floating_ip_allocate(request, pool=None, tenant_id=None, **params):
+-    return FloatingIpManager(request).allocate(pool, tenant_id, **params)
++    result = FloatingIpManager(request).allocate(pool, tenant_id, **params)
++    bump_versions(request, _FIP_VERSIONS)
++    return result
+ 
+ 
+ def tenant_floating_ip_release(request, floating_ip_id):
+-    return FloatingIpManager(request).release(floating_ip_id)
++    result = FloatingIpManager(request).release(floating_ip_id)
++    bump_versions(request, _FIP_VERSIONS)
++    return result
+ 
+ 
+ def floating_ip_associate(request, floating_ip_id, port_id):
+-    return FloatingIpManager(request).associate(floating_ip_id, port_id)
++    result = FloatingIpManager(request).associate(floating_ip_id, port_id)
++    bump_versions(request, _FIP_VERSIONS)
++    return result
+ 
+ 
+ def floating_ip_disassociate(request, floating_ip_id):
+-    return FloatingIpManager(request).disassociate(floating_ip_id)
++    result = FloatingIpManager(request).disassociate(floating_ip_id)
++    bump_versions(request, _FIP_VERSIONS)
++    return result
+ 
+ 
+ def floating_ip_target_list(request):
+@@ -2212,6 +2373,14 @@ def floating_ip_supported(request):
+     return FloatingIpManager(request).is_supported()
+ 
+ 
++_SECGROUP_VERSIONS = ('secgroup:project',)
++
++
++@cached_api(
++    ttl=600,
++    scope=('token', 'project'),
++    versions=_SECGROUP_VERSIONS,
++)
+ @memoized
+ def security_group_list(request, **params):
+     return SecurityGroupManager(request).list(**params)
+@@ -2222,28 +2391,38 @@ def security_group_get(request, sg_id):
+ 
+ 
+ def security_group_create(request, name, desc):
+-    return SecurityGroupManager(request).create(name, desc)
++    result = SecurityGroupManager(request).create(name, desc)
++    bump_versions(request, _SECGROUP_VERSIONS)
++    return result
+ 
+ 
+ def security_group_delete(request, sg_id):
+-    return SecurityGroupManager(request).delete(sg_id)
++    result = SecurityGroupManager(request).delete(sg_id)
++    bump_versions(request, _SECGROUP_VERSIONS)
++    return result
+ 
+ 
+ def security_group_update(request, sg_id, name, desc):
+-    return SecurityGroupManager(request).update(sg_id, name, desc)
++    result = SecurityGroupManager(request).update(sg_id, name, desc)
++    bump_versions(request, _SECGROUP_VERSIONS)
++    return result
+ 
+ 
+ def security_group_rule_create(request, parent_group_id,
+                                direction, ethertype,
+                                ip_protocol, from_port, to_port,
+                                cidr, group_id, description=None):
+-    return SecurityGroupManager(request).rule_create(
++    result = SecurityGroupManager(request).rule_create(
+         parent_group_id, direction, ethertype, ip_protocol,
+         from_port, to_port, cidr, group_id, description)
++    bump_versions(request, _SECGROUP_VERSIONS)
++    return result
+ 
+ 
+ def security_group_rule_delete(request, sgr_id):
+-    return SecurityGroupManager(request).rule_delete(sgr_id)
++    result = SecurityGroupManager(request).rule_delete(sgr_id)
++    bump_versions(request, _SECGROUP_VERSIONS)
++    return result
+ 
+ 
+ def server_security_groups(request, instance_id):
+@@ -2366,6 +2545,10 @@ def _server_get_addresses(request, server, ports, floating_ips, network_names):
+     return dict(addresses)
+ 
+ 
++# Extensions per neutron endpoint; they only change on upgrades.
++_extensions = ProcessTTLCache(600)
++
++
+ @profiler.trace
+ @memoized
+ def list_extensions(request):
+@@ -2373,12 +2556,20 @@ def list_extensions(request):
+ 
+     :param request: django request object
+     """
++    neutron_url = base.url_for(request, 'network')
++    cached_extensions = _extensions.get(neutron_url)
++    if cached_extensions is not None:
++        return cached_extensions
+     neutron_api = networkclient(request)
+     try:
+         extensions_list = neutron_api.extensions()
+     except exceptions.ServiceCatalogException:
+         return {}
+-    return tuple(extensions_list)
++    # Plain dicts: openstacksdk resources keep the requesting user's
++    # connection, and their computed location names the user's project.
++    result = tuple(e.to_dict(computed=False) for e in extensions_list)
++    _extensions.set(neutron_url, result)
++    return result
+ 
+ 
+ @profiler.trace
+diff --git a/openstack_dashboard/api/nova.py b/openstack_dashboard/api/nova.py
+index b3f7162a7..7768235c1 100644
+--- a/openstack_dashboard/api/nova.py
++++ b/openstack_dashboard/api/nova.py
+@@ -30,11 +30,14 @@ from novaclient.v2 import instance_action as nova_instance_action
+ from novaclient.v2 import servers as nova_servers
+ 
+ from horizon import exceptions as horizon_exceptions
++from horizon.utils.cached import bump_versions
++from horizon.utils.cached import cached_api
+ from horizon.utils import memoized
+ 
+ from openstack_dashboard.api import _nova
+ from openstack_dashboard.api import base
+ from openstack_dashboard.api import cinder
++from openstack_dashboard.api import glance
+ from openstack_dashboard.contrib.developer.profiler import api as profiler
+ from openstack_dashboard.utils import settings as utils
+ 
+@@ -229,6 +232,9 @@ def server_mks_console(request, instance_id):
+     return MKSConsole(console['remote_console'])
+ 
+ 
++_FLAVOR_VERSIONS = ('flavor:global',)
++
++
+ @profiler.trace
+ def flavor_create(request, name, memory, vcpu, disk, flavorid='auto',
+                   ephemeral=0, swap=0, metadata=None, is_public=True):
+@@ -239,12 +245,14 @@ def flavor_create(request, name, memory, vcpu, disk, flavorid='auto',
+                                                       is_public=is_public)
+     if (metadata):
+         flavor_extra_set(request, flavor.id, metadata)
++    bump_versions(request, _FLAVOR_VERSIONS)
+     return flavor
+ 
+ 
+ @profiler.trace
+ def flavor_delete(request, flavor_id):
+     _nova.novaclient(request).flavors.delete(flavor_id)
++    bump_versions(request, _FLAVOR_VERSIONS)
+ 
+ 
+ @profiler.trace
+@@ -255,6 +263,11 @@ def flavor_get(request, flavor_id, get_extras=False):
+     return flavor
+ 
+ 
++@cached_api(
++    ttl=1800,
++    scope=('token', 'project'),
++    versions=_FLAVOR_VERSIONS,
++)
+ @profiler.trace
+ @memoized.memoized
+ def flavor_list(request, is_public=None, get_extras=False):
+@@ -371,28 +384,45 @@ def flavor_extra_set(request, flavor_id, metadata):
+ 
+ @profiler.trace
+ def snapshot_create(request, instance_id, name):
+-    return _nova.novaclient(request).servers.create_image(instance_id, name)
++    image_id = _nova.novaclient(request).servers.create_image(
++        instance_id, name)
++    # The snapshot is a new glance image.
++    bump_versions(request, glance._IMAGE_VERSIONS)
++    return image_id
++
++
++_KEYPAIR_VERSIONS = ('keypair:user',)
+ 
+ 
+ @profiler.trace
+ def keypair_create(request, name, key_type='ssh'):
+     microversion = get_microversion(request, 'key_types')
+-    return _nova.novaclient(request, microversion).\
++    result = _nova.novaclient(request, microversion).\
+         keypairs.create(name, key_type=key_type)
++    bump_versions(request, _KEYPAIR_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def keypair_import(request, name, public_key, key_type='ssh'):
+     microversion = get_microversion(request, 'key_types')
+-    return _nova.novaclient(request, microversion).\
++    result = _nova.novaclient(request, microversion).\
+         keypairs.create(name, public_key, key_type)
++    bump_versions(request, _KEYPAIR_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def keypair_delete(request, name):
+     _nova.novaclient(request).keypairs.delete(name)
++    bump_versions(request, _KEYPAIR_VERSIONS)
+ 
+ 
++@cached_api(
++    ttl=1800,
++    scope=('token', 'user'),
++    versions=_KEYPAIR_VERSIONS,
++)
+ @profiler.trace
+ def keypair_list(request):
+     microversion = get_microversion(request, 'key_type_list')
+@@ -433,7 +463,7 @@ def server_create(request, name, image, flavor, key_name, user_data,
+     if description is not None:
+         kwargs['description'] = description
+ 
+-    return Server(nova_client.servers.create(
++    result = Server(nova_client.servers.create(
+         name.strip(), image, flavor, userdata=user_data,
+         security_groups=security_groups,
+         key_name=key_name, block_device_mapping=block_device_mapping,
+@@ -442,11 +472,14 @@ def server_create(request, name, image, flavor, key_name, user_data,
+         min_count=instance_count, admin_pass=admin_pass,
+         disk_config=disk_config, config_drive=config_drive,
+         meta=meta, scheduler_hints=scheduler_hints, **kwargs), request)
++    bump_versions(request, _SERVER_VERSIONS)
++    return result
+ 
+ 
+ @profiler.trace
+ def server_delete(request, instance_id):
+     _nova.novaclient(request).servers.delete(instance_id)
++    bump_versions(request, _SERVER_VERSIONS)
+     # Session is available and consistent for the current view
+     # among Horizon django servers even in load-balancing setup,
+     # so only the view listing the servers will recognize it as
+@@ -532,6 +565,16 @@ def server_list_paged(request,
+     return (servers, has_more_data, has_prev_data)
+ 
+ 
++_SERVER_VERSIONS = ('server:project', 'server:global')
++
++
++# Other tables use the unpaged list to name servers. server_list_paged
++# (the instances table) is not cached, so status polling stays live.
++@cached_api(
++    ttl=10,
++    scope=('token', 'project'),
++    versions=_SERVER_VERSIONS,
++)
+ @profiler.trace
+ def server_list(request, search_opts=None, detailed=True):
+     (servers, has_more_data, _) = server_list_paged(request,
+@@ -733,6 +776,9 @@ def _merge_usage_list(usages, next_usage_list):
+             usages[next_usage.tenant_id] = next_usage
+ 
+ 
++# Usage over the selected period (day granularity); computing it in nova
++# takes seconds on a large cloud.
++@cached_api(ttl=300, scope=('authz',))
+ @profiler.trace
+ def usage_get(request, tenant_id, start, end):
+     client = upgrade_api(request, _nova.novaclient(request), '2.40')
+@@ -750,6 +796,7 @@ def usage_get(request, tenant_id, start, end):
+     return NovaUsage(usage)
+ 
+ 
++@cached_api(ttl=300, scope=('authz',))
+ @profiler.trace
+ def usage_list(request, start, end):
+     client = upgrade_api(request, _nova.novaclient(request), '2.40')
+@@ -790,14 +837,18 @@ def instance_volume_attach(request, volume_id, instance_id, device):
+                 _('Multiattach volumes are not yet supported.'))
+     else:
+         client = _nova.novaclient(request)
+-    return client.volumes.create_server_volume(
++    result = client.volumes.create_server_volume(
+         instance_id, volume_id, device)
++    bump_versions(request, ('volume:project',))
++    return result
+ 
+ 
+ @profiler.trace
+ def instance_volume_detach(request, instance_id, att_id):
+-    return _nova.novaclient(request).volumes.delete_server_volume(instance_id,
+-                                                                  att_id)
++    result = _nova.novaclient(request).volumes.delete_server_volume(
++        instance_id, att_id)
++    bump_versions(request, ('volume:project',))
++    return result
+ 
+ 
+ @profiler.trace
+@@ -915,6 +966,10 @@ def tenant_absolute_limits(request, reserved=False, tenant_id=None):
+     return limits_dict
+ 
+ 
++@cached_api(
++    ttl=3600,
++    scope=('token', 'project'),
++)
+ @profiler.trace
+ def availability_zone_list(request, detailed=False):
+     nc = _nova.novaclient(request)
+diff --git a/openstack_dashboard/api/placement.py b/openstack_dashboard/api/placement.py
+index 2fc68c4b2..c1485e503 100644
+--- a/openstack_dashboard/api/placement.py
++++ b/openstack_dashboard/api/placement.py
+@@ -10,14 +10,16 @@
+ #    License for the specific language governing permissions and limitations
+ #    under the License.
+ 
++from concurrent import futures
++
+ from django.conf import settings
+ from keystoneauth1 import adapter
+ from keystoneauth1 import identity
+ from keystoneauth1 import session
+ 
+-from openstack_dashboard.api import base
+-
++from horizon.utils.cached import cached_api
+ from horizon.utils.memoized import memoized
++from openstack_dashboard.api import base
+ 
+ 
+ class Adapter(adapter.LegacyJsonAdapter):
+@@ -96,6 +98,17 @@ def resource_provider_traits(request, uuid):
+     return _get_json(request, f'/resource_providers/{uuid}/traits')['traits']
+ 
+ 
++# Two placement calls per resource provider; run them in parallel.
++_PROVIDER_DETAIL_WORKERS = 16
++
++
++def _provider_details(request, uuid):
++    return (resource_provider_inventories(request, uuid),
++            resource_provider_usages(request, uuid))
++
++
++@cached_api(ttl=60, scope=('token',))
++@memoized
+ def get_providers(request):
+     providers = resource_providers(request)
+     # Filter to root providers only (microversion 1.14+). Nested child
+@@ -104,9 +117,11 @@ def get_providers(request):
+     # by the number of devices rather than the number of hosts.
+     providers = [p for p in providers
+                  if p.get('parent_provider_uuid') is None]
+-    for p in providers:
+-        inventories = resource_provider_inventories(request, p['uuid'])
+-        usages = resource_provider_usages(request, p['uuid'])
++    workers = min(_PROVIDER_DETAIL_WORKERS, max(1, len(providers)))
++    with futures.ThreadPoolExecutor(max_workers=workers) as executor:
++        details = list(executor.map(
++            lambda p: _provider_details(request, p['uuid']), providers))
++    for p, (inventories, usages) in zip(providers, details):
+         vcpus = inventories.get('VCPU')
+         pcpus = inventories.get('PCPU')
+         memory = inventories.get('MEMORY_MB')
+diff --git a/openstack_dashboard/dashboards/admin/floating_ips/views.py b/openstack_dashboard/dashboards/admin/floating_ips/views.py
+index 7855e9f13..683920172 100644
+--- a/openstack_dashboard/dashboards/admin/floating_ips/views.py
++++ b/openstack_dashboard/dashboards/admin/floating_ips/views.py
+@@ -19,6 +19,7 @@ from django.urls import reverse
+ from django.urls import reverse_lazy
+ from django.utils.translation import gettext_lazy as _
+ import netaddr
++from oslo_utils import uuidutils
+ 
+ from horizon import exceptions
+ from horizon import forms
+@@ -27,6 +28,7 @@ from horizon.utils import memoized
+ from horizon import views
+ 
+ from openstack_dashboard import api
++from openstack_dashboard.utils import futurist_utils
+ 
+ from openstack_dashboard.dashboards.admin.floating_ips \
+     import forms as fip_forms
+@@ -61,6 +63,49 @@ class IndexView(tables.DataTableView):
+     table_class = fip_tables.FloatingIPsTable
+     page_title = _("Floating IPs")
+ 
++    # Up to this many servers are fetched one by one (in parallel batches);
++    # above it one list of all servers is cheaper.
++    _SERVER_LOOKUP_MAX = 50
++
++    def _get_instance_names(self, instance_ids):
++        """Names of the servers the floating IPs are associated with.
++
++        Listing every server of every project only to name a few takes
++        seconds on a large cloud.
++        """
++        # device_id is set by the port owner and ends up in the URL of an
++        # admin request.
++        ids = sorted(i for i in set(instance_ids)
++                     if uuidutils.is_uuid_like(i))
++        if not ids:
++            return {}
++        try:
++            if len(ids) > self._SERVER_LOOKUP_MAX:
++                instances, has_more = api.nova.server_list(
++                    self.request,
++                    search_opts={'all_tenants': True},
++                    detailed=False)
++                return dict((obj.id, obj.name) for obj in instances)
++
++            def _get(server_id):
++                try:
++                    return api.nova.server_get(self.request, server_id)
++                except Exception:
++                    # Deleted, or not a server: shown without a name.
++                    return None
++
++            names = {}
++            for start in range(0, len(ids), 10):
++                for server in futurist_utils.call_functions_parallel(
++                        *[(_get, [i]) for i in ids[start:start + 10]]):
++                    if server:
++                        names[server.id] = server.name
++            return names
++        except Exception:
++            exceptions.handle(self.request,
++                              _('Unable to retrieve instance list.'))
++            return {}
++
+     @memoized.memoized_method
+     def get_data(self):
+         floating_ips = []
+@@ -75,17 +120,9 @@ class IndexView(tables.DataTableView):
+                               _('Unable to retrieve floating IP list.'))
+ 
+         if floating_ips:
+-            instances = []
+-            try:
+-                instances, has_more = api.nova.server_list(
+-                    self.request,
+-                    search_opts={'all_tenants': True},
+-                    detailed=False)
+-            except Exception:
+-                exceptions.handle(
+-                    self.request,
+-                    _('Unable to retrieve instance list.'))
+-            instances_dict = dict((obj.id, obj.name) for obj in instances)
++            instances_dict = self._get_instance_names(
++                [ip.instance_id for ip in floating_ips
++                 if ip.instance_id and ip.instance_type == 'compute'])
+ 
+             tenants = get_tenant_list(self.request)
+             tenant_dict = OrderedDict([(t.id, t) for t in tenants])
+diff --git a/openstack_dashboard/dashboards/admin/instances/views.py b/openstack_dashboard/dashboards/admin/instances/views.py
+index efa28dd76..33e3e0fbd 100644
+--- a/openstack_dashboard/dashboards/admin/instances/views.py
++++ b/openstack_dashboard/dashboards/admin/instances/views.py
+@@ -118,6 +118,16 @@ class AdminIndexView(tables.PagedTableMixin, tables.DataTableView):
+             exceptions.handle(self.request, ignore=True)
+             return {}
+ 
++    def _get_images_for(self, instances, volume_dict):
++        # Only the images of the listed instances, not the whole catalogue.
++        try:
++            return views.get_images_by_ids(
++                self.request,
++                views.image_ids_for_instances(instances, volume_dict))
++        except Exception:
++            exceptions.handle(self.request, ignore=True)
++            return {}
++
+     def _get_images_by_name(self, image_name):
+         result = api.glance.image_list_detailed(
+             self.request, filters={'name': image_name})
+@@ -177,11 +187,10 @@ class AdminIndexView(tables.PagedTableMixin, tables.DataTableView):
+         self._needs_filter_first = False
+ 
+         results = futurist_utils.call_functions_parallel(
+-            self._get_images,
+             self._get_volumes,
+             self._get_flavors,
+             self._get_tenants)
+-        image_dict, volume_dict, flavor_dict, tenant_dict = results
++        volume_dict, flavor_dict, tenant_dict = results
+ 
+         non_api_filter_info = [
+             ('project', 'tenant_id', tenant_dict.values()),
+@@ -202,7 +211,7 @@ class AdminIndexView(tables.PagedTableMixin, tables.DataTableView):
+         instances = self._get_instances(search_opts, sort_dir)
+ 
+         if not filter_by_image_name:
+-            image_dict = self._get_images()
++            image_dict = self._get_images_for(instances, volume_dict)
+ 
+         # Loop through instances to get image, flavor and tenant info.
+         for inst in instances:
+diff --git a/openstack_dashboard/dashboards/admin/networks/ports/tables.py b/openstack_dashboard/dashboards/admin/networks/ports/tables.py
+index 5b81b03d1..f831d2d7b 100644
+--- a/openstack_dashboard/dashboards/admin/networks/ports/tables.py
++++ b/openstack_dashboard/dashboards/admin/networks/ports/tables.py
+@@ -69,3 +69,15 @@ class PortsTable(project_tables.PortsTable):
+ 
+ class PortsTab(project_port_tab):
+     table_classes = (PortsTable,)
++
++    def get_ports_data(self):
++        # Unlike the project panel, list the ports of every project,
++        # including ports without a project such as router gateways.
++        try:
++            network_id = self.tab_group.kwargs['network_id']
++            ports = api.neutron.port_list(self.request, network_id=network_id)
++        except Exception:
++            ports = []
++            msg = _('Port list can not be retrieved.')
++            exceptions.handle(self.request, msg)
++        return ports
+diff --git a/openstack_dashboard/dashboards/admin/networks/views.py b/openstack_dashboard/dashboards/admin/networks/views.py
+index c4c671fba..78c7bb8db 100644
+--- a/openstack_dashboard/dashboards/admin/networks/views.py
++++ b/openstack_dashboard/dashboards/admin/networks/views.py
+@@ -63,21 +63,14 @@ class IndexView(tables.PagedTableMixin, tables.DataTableView):
+         tenant_dict = OrderedDict([(t.id, t) for t in tenants])
+         return tenant_dict
+ 
+-    def _get_agents_data(self, network):
+-        agents = []
+-        data = _("Unknown")
+-
++    def _get_agent_counts(self):
++        # One call per DHCP agent instead of one per listed network.
+         try:
+-            # This method is called for each network. If agent-list cannot
+-            # be retrieved, we will see many pop-ups. So the error message
+-            # will be popup-ed in get_data() below.
+-            agents = api.neutron.list_dhcp_agent_hosting_networks(
+-                self.request, network)
+-            data = len(agents)
++            return api.neutron.dhcp_agent_network_counts(self.request)
+         except Exception:
+             msg = _('Unable to list dhcp agents hosting network.')
+             exceptions.handle(self.request, msg)
+-        return data
++            return None
+ 
+     def needs_filter_first(self, table):
+         return getattr(self, "_needs_filter_first", False)
+@@ -127,11 +120,13 @@ class IndexView(tables.PagedTableMixin, tables.DataTableView):
+                 admin_utils.is_dhcp_agent_scheduler_supported(self.request)):
+             self.exception = False
+             tenant_dict = self._get_tenant_list()
++            agent_counts = self._get_agent_counts()
+             for n in networks:
+                 # Set tenant name
+                 tenant = tenant_dict.get(n.tenant_id, None)
+                 n.tenant_name = getattr(tenant, 'name', None)
+-                n.num_agents = self._get_agents_data(n.id)
++                n.num_agents = (_("Unknown") if agent_counts is None
++                                else agent_counts.get(n.id, 0))
+         return networks
+ 
+     def get_filters(self, filters=None, filters_map=None):
+diff --git a/openstack_dashboard/dashboards/admin/volumes/views.py b/openstack_dashboard/dashboards/admin/volumes/views.py
+index 2fb812f26..a643d5661 100644
+--- a/openstack_dashboard/dashboards/admin/volumes/views.py
++++ b/openstack_dashboard/dashboards/admin/volumes/views.py
+@@ -78,20 +78,6 @@ class VolumesView(tables.PagedTableMixin, volumes_views.VolumeTableMixIn,
+                 msg = _('Unable to retrieve volume project information.')
+                 exceptions.handle(self.request, msg)
+ 
+-        def _task_get_instances():
+-            # As long as Nova API does not allow passing attached_instance_ids
+-            # to nova.server_list, this call can be forged to pass anything
+-            # != None
+-            instances.extend(self._get_instances(
+-                search_opts={'all_tenants': True}))
+-
+-            # In volumes tab we don't need to know about the assignment
+-            # instance-image, therefore fixing it to an empty value
+-            for instance in instances:
+-                if hasattr(instance, 'image'):
+-                    if isinstance(instance.image, dict):
+-                        instance.image['name'] = "-"
+-
+         def _task_get_volumes_snapshots():
+             volume_ids_with_snapshots.extend(
+                 self._get_volumes_ids_with_snapshots(
+@@ -108,7 +94,6 @@ class VolumesView(tables.PagedTableMixin, volumes_views.VolumeTableMixIn,
+         if 'project' in filters:
+             futurist_utils.call_functions_parallel(
+                 _task_get_tenants,
+-                _task_get_instances,
+                 _task_get_volumes_snapshots
+             )
+ 
+@@ -127,9 +112,9 @@ class VolumesView(tables.PagedTableMixin, volumes_views.VolumeTableMixIn,
+             futurist_utils.call_functions_parallel(
+                 _task_get_volumes,
+                 _task_get_tenants,
+-                _task_get_instances,
+                 _task_get_volumes_snapshots
+             )
++        instances.extend(self._get_attached_instances(attached_instance_ids))
+ 
+         self._set_volume_attributes(
+             volumes, instances, volume_ids_with_snapshots)
+diff --git a/openstack_dashboard/dashboards/project/instances/views.py b/openstack_dashboard/dashboards/project/instances/views.py
+index ca7e6333b..eb2bdd203 100644
+--- a/openstack_dashboard/dashboards/project/instances/views.py
++++ b/openstack_dashboard/dashboards/project/instances/views.py
+@@ -60,6 +60,57 @@ from openstack_dashboard.views import get_url_with_pagination
+ 
+ LOG = logging.getLogger(__name__)
+ 
++# Image ids per glance list call; keeps the URL short.
++_IMAGE_ID_CHUNK = 40
++
++
++def image_ids_for_instances(instances, volume_dict):
++    """Return the ids of the images shown for ``instances``.
++
++    That is the image of an image-backed instance, or the source image of
++    the boot volume (first attachment by device name) of a volume-backed
++    instance.
++    """
++    attachments = {}
++    for volume in volume_dict.values():
++        for attachment in getattr(volume, 'attachments', None) or []:
++            attachments.setdefault(attachment.get('server_id'), []).append(
++                (attachment.get('device') or '', volume))
++    ids = set()
++    for instance in instances:
++        image = getattr(instance, 'image', None)
++        if isinstance(image, dict):
++            if image.get('id'):
++                ids.add(image['id'])
++            continue
++        boot = sorted(attachments.get(instance.id, []), key=lambda a: a[0])
++        if boot:
++            metadata = getattr(boot[0][1], 'volume_image_metadata', None)
++            if (metadata or {}).get('image_id'):
++                ids.add(metadata['image_id'])
++    return ids
++
++
++def get_images_by_ids(request, image_ids):
++    """Fetch the given images only, instead of the whole image catalogue.
++
++    Community images are only listed when asked for explicitly, so ids not
++    found in the default listing are looked up once more with
++    ``visibility=community``.
++    """
++    image_map = {}
++    for visibility in (None, 'community'):
++        missing = sorted(i for i in image_ids if i not in image_map)
++        for start in range(0, len(missing), _IMAGE_ID_CHUNK):
++            id_filter = {
++                'id': 'in:' + ','.join(missing[start:start + _IMAGE_ID_CHUNK])}
++            if visibility:
++                id_filter['visibility'] = visibility
++            images = api.glance.image_list_detailed(
++                request, filters=id_filter)[0]
++            image_map.update((image.id, image) for image in images)
++    return image_map
++
+ 
+ class IndexView(tables.PagedTableMixin, tables.DataTableView):
+     table_class = project_tables.InstancesTable
+@@ -148,17 +199,34 @@ class IndexView(tables.PagedTableMixin, tables.DataTableView):
+             exceptions.handle(self.request, ignore=True)
+             return {}
+ 
++    def _get_images_for(self, instances, volume_dict):
++        try:
++            return get_images_by_ids(
++                self.request, image_ids_for_instances(instances, volume_dict))
++        except Exception:
++            exceptions.handle(self.request, ignore=True)
++            return {}
++
+     def get_data(self):
+         marker, sort_dir = self._get_marker()
+         search_opts = self.get_filters({'marker': marker, 'paginate': True})
+ 
+-        image_dict, flavor_dict, volume_dict = \
+-            futurist_utils.call_functions_parallel(
+-                self._get_images, self._get_flavors, self._get_volumes
+-            )
++        # Only a filter by image name needs the whole image catalogue; the
++        # table itself needs just the images of the listed instances.
++        if 'image_name' in search_opts:
++            image_dict, flavor_dict, volume_dict = \
++                futurist_utils.call_functions_parallel(
++                    self._get_images, self._get_flavors, self._get_volumes
++                )
++        else:
++            image_dict = None
++            flavor_dict, volume_dict = \
++                futurist_utils.call_functions_parallel(
++                    self._get_flavors, self._get_volumes
++                )
+ 
+         non_api_filter_info = (
+-            ('image_name', 'image', image_dict.values()),
++            ('image_name', 'image', (image_dict or {}).values()),
+             ('flavor_name', 'flavor', flavor_dict.values()),
+         )
+         if not process_non_api_filters(search_opts, non_api_filter_info):
+@@ -166,6 +234,8 @@ class IndexView(tables.PagedTableMixin, tables.DataTableView):
+             return []
+ 
+         instances = self._get_instances(search_opts, sort_dir)
++        if image_dict is None:
++            image_dict = self._get_images_for(instances, volume_dict)
+ 
+         # Loop through instances to get flavor info.
+         for instance in instances:
+diff --git a/openstack_dashboard/dashboards/project/volumes/views.py b/openstack_dashboard/dashboards/project/volumes/views.py
+index 03f43f9f1..06cb7f0cc 100644
+--- a/openstack_dashboard/dashboards/project/volumes/views.py
++++ b/openstack_dashboard/dashboards/project/volumes/views.py
+@@ -26,6 +26,7 @@ from django.urls import reverse_lazy
+ from django.utils import encoding
+ from django.utils.translation import gettext_lazy as _
+ from django.views import generic
++from oslo_utils import uuidutils
+ 
+ from horizon import exceptions
+ from horizon import forms
+@@ -79,6 +80,33 @@ class VolumeTableMixIn(object):
+                                 "attachment information"))
+             return []
+ 
++    def _get_attached_instances(self, instance_ids):
++        """Fetch only the servers attached to the listed volumes.
++
++        Listing every server (for an admin: of every project) to name a
++        page of attachments takes seconds on a large cloud.
++        """
++        def _get(server_id):
++            try:
++                return nova.server_get(self.request, server_id)
++            except Exception:
++                # Deleted or not visible: shown without an instance name.
++                return None
++
++        ids = sorted(i for i in set(instance_ids)
++                     if uuidutils.is_uuid_like(i))
++        instances = []
++        for start in range(0, len(ids), 10):
++            batch = ids[start:start + 10]
++            instances.extend(s for s in futurist_utils.call_functions_parallel(
++                *[(_get, [server_id]) for server_id in batch]) if s)
++        # In volumes tab we don't need to know about the assignment
++        # instance-image, therefore fixing it to an empty value
++        for instance in instances:
++            if isinstance(getattr(instance, 'image', None), dict):
++                instance.image['name'] = "-"
++        return instances
++
+     def _get_volumes_ids_with_snapshots(self, search_opts=None):
+         try:
+             volume_ids = []
+@@ -156,19 +184,8 @@ class VolumesView(tables.PagedTableMixin, VolumeTableMixIn,
+             volumes.extend(self._get_volumes(search_opts=filters))
+             attached_instance_ids.extend(
+                 self._get_attached_instance_ids(volumes))
+-
+-        def _task_get_instances():
+-            # As long as Nova API does not allow passing attached_instance_ids
+-            # to nova.server_list, this call can be forged to pass anything
+-            # != None
+-            instances.extend(self._get_instances())
+-
+-            # In volumes tab we don't need to know about the assignment
+-            # instance-image, therefore fixing it to an empty value
+-            for instance in instances:
+-                if hasattr(instance, 'image'):
+-                    if isinstance(instance.image, dict):
+-                        instance.image['name'] = "-"
++            instances.extend(
++                self._get_attached_instances(attached_instance_ids))
+ 
+         def _task_get_volumes_snapshots():
+             volume_ids_with_snapshots.extend(
+@@ -176,7 +193,6 @@ class VolumesView(tables.PagedTableMixin, VolumeTableMixIn,
+ 
+         futurist_utils.call_functions_parallel(
+             _task_get_volumes,
+-            _task_get_instances,
+             _task_get_volumes_snapshots)
+ 
+         self._set_volume_attributes(
+@@ -214,9 +230,24 @@ class DetailView(tabs.TabbedTableView):
+                 self.request, search_opts=search_opts)
+             if snapshots:
+                 setattr(volume, 'has_snapshot', True)
++            attached_ids = [att['server_id'] for att in volume.attachments
++                            if uuidutils.is_uuid_like(att['server_id'])]
++            instance_map = {}
++            if attached_ids:
++                try:
++                    servers, _more = nova.server_list(
++                        self.request,
++                        search_opts={'uuid': attached_ids,
++                                     'all_tenants': False})
++                    instance_map = {s.id: s for s in servers}
++                except Exception:
++                    # Older nova does not filter by uuid.
++                    instance_map = {
++                        sid: nova.server_get(self.request, sid)
++                        for sid in attached_ids
++                    }
+             for att in volume.attachments:
+-                att['instance'] = nova.server_get(self.request,
+-                                                  att['server_id'])
++                att['instance'] = instance_map.get(att['server_id'])
+             if getattr(volume, 'group_id', None):
+                 volume.group = cinder.group_get(self.request, volume.group_id)
+             else:
+-- 
+2.43.0
+
